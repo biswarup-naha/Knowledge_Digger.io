@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from src.config.app_config import get_settings
@@ -5,6 +7,7 @@ from src.controllers.v1.document_controller import create_document_router
 from src.controllers.v1.health_controller import create_health_router
 from src.controllers.v1.info_controller import create_info_router
 from src.controllers.v1.query_controller import create_query_router
+from src.db.session import ensure_pgvector_schema
 from src.services.document_service import (
     DocumentChunkingService,
     DocumentExtractionService,
@@ -24,6 +27,12 @@ class App:
         self.app = self._create_app()
 
     def _create_app(self) -> FastAPI:
+        @asynccontextmanager
+        async def lifespan(_: FastAPI):
+            if self.settings.DATABASE_URL:
+                ensure_pgvector_schema()
+            yield
+
         app = FastAPI(
             title=self.settings.APP_NAME,
             description="A private, document-grounded knowledge API",
@@ -31,6 +40,7 @@ class App:
             docs_url=f"{self.settings.API_PREFIX}/docs",
             redoc_url=f"{self.settings.API_PREFIX}/redoc",
             openapi_url=f"{self.settings.API_PREFIX}/openapi.json",
+            lifespan=lifespan,
         )
 
         self._register_routes(app)
@@ -45,12 +55,6 @@ class App:
         chunking_service = DocumentChunkingService()
         vector_store_service = VectorStoreService(
             embedding_service=embedding_service,
-            collection_name=self.settings.CHROMA_COLLECTION or "knowledge_documents",
-            mode=self.settings.CHROMA_MODE,
-            host=self.settings.CHROMA_HOST,
-            port=self.settings.CHROMA_PORT,
-            ssl=self.settings.CHROMA_SSL,
-            auth_token=self.settings.CHROMA_AUTH_TOKEN,
         )
         ingestion_service = DocumentIngestionService(extraction_service, chunking_service, vector_store_service)
         query_service = QueryService(vector_store_service, generation_service)

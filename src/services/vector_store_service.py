@@ -1,69 +1,45 @@
+from collections.abc import Callable
 
-from pathlib import Path
-from typing import Literal
-
-import chromadb
 import numpy as np
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
 
+from src.db.models import DocumentChunk
+from src.db.session import get_session_factory
 from src.interfaces.embeddings import EmbeddingProvider
 
 
 class VectorStoreService:
+    """Stores and searches document chunk embeddings in PostgreSQL via pgvector."""
+
     def __init__(
         self,
         embedding_service: EmbeddingProvider,
-        persist_directory: str = "data/chroma",
-        collection_name: str = "knowledge_documents",
-        mode: Literal["local", "http"] = "local",
-        host: str = "localhost",
-        port: int = 8000,
-        ssl: bool = False,
-        auth_token: str = "",
+        session_factory: Callable[[], Session] | None = None,
     ) -> None:
         self.embedding_service = embedding_service
+        self._session_factory = session_factory
 
-        if mode == "http":
-            headers = (
-                {"Authorization": f"Bearer {auth_token}"}
-                if auth_token
-                else None
-            )
-            self.client = chromadb.HttpClient(
-                host=host,
-                port=port,
-                ssl=ssl,
-                headers=headers,
-            )
-        else:
-            Path(persist_directory).mkdir(parents=True, exist_ok=True)
-            self.client = chromadb.PersistentClient(
-                path=persist_directory
-            )
-
-        self.collection = self.client.get_or_create_collection(
-            name=collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
-
+    def _get_session(self) -> Session:
+        factory = self._session_factory or get_session_factory()
+        return factory()
 
     def add_chunks(
         self,
         user_id: str,
         document_id: str,
         chunks: list[str],
-        filename: str = ""
+        filename: str = "",
     ) -> int:
-        """Inserts or safely re-indexes a document's chunks in the database. 
-        One important limitation: ChromaDB doesn't provide a transaction spanning these operations. So this approach reduces the risk of losing the old version if embedding generation fails, but it isn't fully atomic if a database operation fails midway."""
-
+        """Atomically replace a document's chunks and embeddings in PostgreSQL."""
         if not isinstance(user_id, str) or not user_id.strip():
-            raise TypeError("User ID must be a non-empty string")
+            raise ValueError("User ID must be a non-empty string")
         if not isinstance(document_id, str) or not document_id.strip():
-            raise TypeError("Document ID must be a non-empty string")
+            raise ValueError("Document ID must be a non-empty string")
         if not isinstance(chunks, list):
             raise TypeError("Chunks must be a list of strings")
         if any(not isinstance(chunk, str) or not chunk.strip() for chunk in chunks):
-            raise TypeError("All chunks must be non-empty strings")
+            raise ValueError("All chunks must be non-empty strings")
 
         if not chunks:
             return 0
@@ -79,50 +55,27 @@ class VectorStoreService:
         if not np.isfinite(embeddings).all():
             raise ValueError("Embeddings contain invalid numeric values")
 
-        ids = [
-            f"{user_id}:{document_id}:{index}"
-            for index in range(len(chunks))
+        rows = [
+            DocumentChunk(
+                id=f"{user_id}:{document_id}:{index}",
+                user_id=user_id,
+                document_id=document_id,
+                chunk_index=index,
+                filename=filename,
+                text=chunk,
+                embedding=embeddings[index].tolist(),
+            )
+            for index, chunk in enumerate(chunks)
         ]
 
-        metadatas: list[chromadb.Metadata] = [
-            {
-                "user_id": user_id,
-                "document_id": document_id,
-                "chunk_index": index,
-                "filename": filename
-            }
-            for index in range(len(chunks))
-        ]
-
-        # Upsert the new version before removing obsolete chunks
-        self.collection.upsert(
-            ids=ids,
-            documents=chunks,
-            embeddings=embeddings,
-            metadatas=metadatas,
-        )
-
-        # Retrieve only chunks belonging to this user's document
-        matching_chunks = self.collection.get(
-            where={
-                "$and": [
-                    {"user_id": user_id},
-                    {"document_id": document_id},
-                ]
-            },
-            include=[],
-        )
-
-        # Remove chunks left over from the previous, longer version
-        current_ids = set(ids)
-        stale_ids = [
-            chunk_id
-            for chunk_id in matching_chunks["ids"]
-            if chunk_id not in current_ids
-        ]
-
-        if stale_ids:
-            self.collection.delete(ids=stale_ids)
+        with self._get_session() as session, session.begin():
+            session.execute(
+                delete(DocumentChunk).where(
+                    DocumentChunk.user_id == user_id,
+                    DocumentChunk.document_id == document_id,
+                )
+            )
+            session.add_all(rows)
 
         return len(chunks)
 
@@ -132,82 +85,62 @@ class VectorStoreService:
         query: str,
         top_k: int = 3,
     ) -> list[dict]:
-        """
-        Searches the database for documents related to the query bound by top_k records
-        """
-
+        """Search pgvector for the top_k most similar chunks belonging to user_id."""
         if not isinstance(user_id, str) or not user_id.strip():
             raise ValueError("User ID must be a non-empty string")
         if not isinstance(query, str) or not query.strip():
             raise ValueError("Query must be a non-empty string")
         if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k <= 0:
             raise ValueError("top_k must be a positive integer")
-        if self.collection.count() == 0:
-            return []
 
-        query_embedding = self.embedding_service.embed_text(query)
-        results = self.collection.query(
-            query_embeddings=[query_embedding],
-            n_results=min(top_k, self.collection.count()),
-            where={"user_id": user_id},
-            include=["documents", "metadatas", "distances"],
+        query_embedding = np.asarray(
+            self.embedding_service.embed_text(query),
+            dtype=np.float32,
         )
-        documents_result = results["documents"]
-        metadatas_result = results["metadatas"]
-        distances_result = results["distances"]
+        if query_embedding.ndim != 1 or not np.isfinite(query_embedding).all():
+            raise ValueError("Query embedding must be a finite 1D vector")
 
-        if (
-            documents_result is None
-            or metadatas_result is None
-            or distances_result is None
-            or not documents_result
-            or not metadatas_result
-            or not distances_result
-        ):
-            return []
+        distance_expr = DocumentChunk.embedding.cosine_distance(
+            query_embedding.tolist()
+        ).label("distance")
 
-        documents = documents_result[0]
-        metadatas = metadatas_result[0]
-        distances = distances_result[0]
+        stmt = (
+            select(DocumentChunk, distance_expr)
+            .where(DocumentChunk.user_id == user_id)
+            .order_by(distance_expr)
+            .limit(top_k)
+        )
 
-        if documents is None or metadatas is None or distances is None:
-            return []
+        with self._get_session() as session:
+            results = session.execute(stmt).all()
 
         return [
             {
                 "rank": index + 1,
-                "text": document,
-                "metadata": metadata,
-                "score": 1.0 - distance,
+                "text": chunk.text,
+                "metadata": {
+                    "user_id": chunk.user_id,
+                    "document_id": chunk.document_id,
+                    "chunk_index": chunk.chunk_index,
+                    "filename": chunk.filename,
+                },
+                "score": float(1.0 - distance),
             }
-            for index, (document, metadata, distance) in enumerate(
-                zip(documents, metadatas, distances)
-            )
+            for index, (chunk, distance) in enumerate(results)
         ]
 
-
     def delete_document(self, user_id: str, document_id: str) -> int:
-        """
-        Deletes a document from the database with the document_id
-        """
+        """Delete all chunks for a document belonging to user_id."""
         if not isinstance(user_id, str) or not user_id.strip():
             raise ValueError("User ID must be a non-empty string")
         if not isinstance(document_id, str) or not document_id.strip():
             raise ValueError("Document ID must be a non-empty string")
 
-        matching_chunks = self.collection.get(
-            where={
-                "$and": [
-                    {"user_id": user_id},
-                    {"document_id": document_id},
-                ]
-            },
-            include=[],
-        )
-        chunk_ids = matching_chunks["ids"]
-
-        if not chunk_ids:
-            return 0
-        
-        self.collection.delete(ids=chunk_ids)
-        return len(chunk_ids)
+        with self._get_session() as session, session.begin():
+            result = session.execute(
+                delete(DocumentChunk).where(
+                    DocumentChunk.user_id == user_id,
+                    DocumentChunk.document_id == document_id,
+                )
+            )
+            return int(result.__sizeof__() or 0)
