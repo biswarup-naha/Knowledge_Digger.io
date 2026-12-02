@@ -10,7 +10,7 @@ from src.services.document_service import (
     DocumentIngestionService,
 )
 
-MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_FILE_SIZE = 25 * 1024 * 1024
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 
 
@@ -61,7 +61,7 @@ def create_document_router(
             if len(content) > MAX_FILE_SIZE:
                 raise HTTPException(
                     status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                    detail="File size exceeds the 10 MB limit",
+                    detail="File size exceeds the 25 MB limit",
                 )
 
             try:

@@ -1,13 +1,13 @@
 
+from src.db.session import ensure_pgvector_schema
 from src.services.embedding_service import EmbeddingService
 from src.services.vector_store_service import VectorStoreService
 
+ensure_pgvector_schema()
 embedding_service = EmbeddingService()
 
 store = VectorStoreService(
     embedding_service=embedding_service,
-    persist_directory="data/chroma-test",
-    collection_name="knowledge_test",
 )
 
 #region Add document

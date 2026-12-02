@@ -7,6 +7,8 @@ requires-python = ">=3.11"
 dependencies = [
     "chromadb>=1.5.9",
     "fastapi>=0.150.0",
+    "pgvector>=0.5.1",
+    "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.0",
     "pypdf>=6.21.1",
     "python-docx>=1.2.0",
